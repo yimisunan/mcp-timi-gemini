@@ -31,6 +31,7 @@
 ├── server.py                  # MCP 服务端本体（零依赖 Python 标准库）
 ├── verify.py                  # 文件层自动化自检（60 项）
 ├── verify_exec.py             # 执行层自动化自检（22 项）
+├── 一键同步.py                # 本机一键从 GitHub 增量同步源码（支持回滚与可选原子部署）
 ├── 改动计划.md                # 版本演进与阶段验收记录
 └── termux-kit/
     ├── install_in_termux.sh   # Termux 一键安装与环境初始化脚本
@@ -130,6 +131,22 @@ mcp bookmark list                 # 查看工作区书签
 mcp bookmark add <别名> <路径>    # 添加/更新工作区书签
 mcp bookmark rm <别名|序号>       # 删除工作区书签
 ```
+
+---
+
+## 多端修改后在本机一键同步
+
+在电脑或其他端修改并推送到 GitHub 后，可在安卓手机（Termux 或 Pydroid 3）源码目录直接运行：
+
+```bash
+python3 一键同步.py --dry-run        # 仅预览差异，不改动本地文件
+python3 一键同步.py                  # 交互确认增量同步（同步后可选原子部署到 ~/gemini-mcp/）
+python3 一键同步.py --yes --deploy   # 免确认同步并自动语法检查 + 原子部署运行文件
+python3 一键同步.py --ssh            # 强制走 Termux 本机 SSH 浅克隆（私有仓库免 Token）
+python3 一键同步.py --rollback       # 一键回滚到最近一次同步前的备份
+```
+
+> 所有覆盖/删除前均自动备份到 `.sync-backup/`（保留最近 5 份），并硬保护 `.mcp-trash/`、`AI撰写/`、`.env` 与 Tailscale 密钥。
 
 ---
 

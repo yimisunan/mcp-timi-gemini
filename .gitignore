@@ -27,6 +27,11 @@ logs/
 *.log
 *.toolpkg
 
+# 同步状态与本地备份（一键同步.py 自动生成）
+.sync-state.json
+.sync-backup/
+.github_sync_token
+
 # 本地临时过程文档
 AI撰写/
 

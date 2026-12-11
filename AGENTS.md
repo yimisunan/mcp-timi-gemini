@@ -6,10 +6,12 @@
 
 ```text
 gemini-mcp-dev/
+├── README.md                  ← 项目对外说明
 ├── AGENTS.md                  ← 本文件
 ├── server.py                  ← MCP 服务本体（文件工具 + 命令执行，原生兼容 Termux）
 ├── verify.py                  ← 文件层自检，60 项
 ├── verify_exec.py             ← 执行层自检，22 项
+├── 一键同步.py                ← 从 GitHub 一键增量同步源码与可选原子部署脚本
 ├── 改动计划.md                ← 历史版本演进与验收记录
 └── termux-kit/                ← Termux + Root + Watchdog 常驻套件（当前运行环境）
     ├── mcp.sh                 ← 启停/守护/热切/菜单脚本（start|stop|status|restart|url|logs|switch|bookmark|menu|test|watchdog|doctor）
@@ -62,6 +64,11 @@ mcp test
 ```
 
 **`mcp restart` 会断开当前这条 MCP 连接**，之后重连即可。
+
+## GitHub 双向同步
+
+- **本机推远端（Termux 中转补丁）**：在 Termux 中使用 `~/gemini-mcp/push_mcp.py`（`--check` / `--dry-run` / `--push -m "..."`），在临时目录按白名单稀疏推送指定文件，不污染源码目录 `.git`。
+- **其他端改完拉回本机**：在本机源码目录运行 `python3 一键同步.py`（支持 `--dry-run`、`--deploy`、`--ssh`、`--rollback`）。
 
 回滚（Termux 内回滚 `server.py`）：
 
