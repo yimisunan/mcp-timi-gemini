@@ -1,0 +1,35 @@
+# 软删除回收站（防止已删旧文件随 Git 提交）
+.mcp-trash/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# 敏感配置与运行态文件（绝不可入库）
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*secret*
+workspaces.conf
+ts/
+run/
+logs/
+
+# 临时备份与旧打包产物
+*.bak
+*.bak.*
+*.new
+*.log
+*.toolpkg
+
+# 本地临时过程文档
+AI撰写/
+
+# 系统杂项
+.DS_Store
+Thumbs.db

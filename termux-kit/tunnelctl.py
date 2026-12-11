@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""gemini-mcp 隧道路由层（Termux 原生版）。
+
+负责 Tailscale Funnel（固定域名，userspace-networking 不冲突手机代理/VPN）
+与 Cloudflare quick tunnel（备用）。
+
+用法：
+  tunnelctl.py up     按 .env 的 TUNNEL_MODE 起隧道
+  tunnelctl.py down   停隧道
+  tunnelctl.py probe  打印节点状态
+  tunnelctl.py pid    打印 tailscaled PID（未运行时输出空）
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_DIR = os.path.join(BASE_DIR, "ts")
+SOCK = os.path.join(STATE_DIR, "tailscaled.sock")
+STATE = os.path.join(STATE_DIR, "tailscaled.state")
+STATEDIR = os.path.join(STATE_DIR, "statedir")
+LOG = os.path.join(STATE_DIR, "tailscaled.log")
+PID_FILE = os.path.join(STATE_DIR, "tailscaled.pid")
+MAX_LOG_BYTES = 5 * 1024 * 1024
+
+
+def find_bin(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    prefix = os.environ.get("PREFIX", "")
+    if prefix:
+        candidate = os.path.join(prefix, "bin", name)
+        if os.path.isfile(candidate):
+            return candidate
+    for base in ("/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        candidate = os.path.join(base, name)
+        if os.path.isfile(candidate):
+            return candidate
+    return name
+
+
+TAILSCALE_BIN = find_bin("tailscale")
+TAILSCALED_BIN = find_bin("tailscaled")
+
+
+def load_env():
+    env = {}
+    path = os.path.join(BASE_DIR, ".env")
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            env[key.strip()] = value.strip().strip("'\"")
+    return env
+
+
+def ts(*args, timeout=90):
+    return subprocess.run(
+        [TAILSCALE_BIN, "--socket=" + SOCK] + list(args),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat_path = "/proc/%d/stat" % pid
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as handle:
+            parts = handle.read().split()
+            if len(parts) > 2 and parts[2] == "Z":
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def read_pid_file():
+    try:
+        with open(PID_FILE, "r", encoding="utf-8") as handle:
+            raw = handle.read().strip()
+            return int(raw) if raw.isdigit() else None
+    except OSError:
+        return None
+
+
+def find_daemon_pids():
+    pids = set()
+    recorded = read_pid_file()
+    if recorded and pid_alive(recorded):
+        pids.add(recorded)
+
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as handle:
+                cmdline = handle.read().decode("utf-8", "replace")
+            if "tailscaled" in cmdline and SOCK in cmdline:
+                pids.add(pid)
+        except OSError:
+            continue
+    return sorted(pids)
+
+
+def daemon_alive():
+    if not os.path.exists(SOCK):
+        return False
+    try:
+        return ts("status", timeout=15).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def rotate_log():
+    try:
+        if os.path.isfile(LOG) and os.path.getsize(LOG) > MAX_LOG_BYTES:
+            prev = LOG + ".prev"
+            if os.path.exists(prev):
+                os.unlink(prev)
+            os.replace(LOG, prev)
+    except OSError:
+        pass
+
+
+def kill_daemon():
+    pids = find_daemon_pids()
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        if not any(pid_alive(pid) for pid in pids) and not os.path.exists(SOCK):
+            break
+        time.sleep(0.3)
+
+    for pid in pids:
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    for path in (SOCK, PID_FILE):
+        if os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def node_fqdn(retries=20):
+    for _ in range(retries):
+        try:
+            result = ts("status", "--json", timeout=20)
+        except (subprocess.TimeoutExpired, OSError):
+            time.sleep(1)
+            continue
+        if result.returncode == 0:
+            try:
+                data = json.loads(result.stdout)
+            except json.JSONDecodeError:
+                data = {}
+            name = (data.get("Self") or {}).get("DNSName") or ""
+            if name.rstrip("."):
+                return name.rstrip(".")
+        time.sleep(1)
+    return None
+
+
+def start_daemon():
+    if daemon_alive():
+        return True
+
+    os.makedirs(STATEDIR, exist_ok=True)
+    try:
+        os.chmod(STATE_DIR, 0o700)
+    except OSError:
+        pass
+
+    kill_daemon()
+    rotate_log()
+
+    with open(LOG, "ab") as log_handle:
+        proc = subprocess.Popen(
+            [
+                TAILSCALED_BIN,
+                "--tun=userspace-networking",
+                "--state=" + STATE,
+                "--statedir=" + STATEDIR,
+                "--socket=" + SOCK,
+                "--port=41641",
+            ],
+            stdout=log_handle,
+            stderr=log_handle,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    try:
+        with open(PID_FILE, "w", encoding="utf-8") as handle:
+            handle.write("%d\n" % proc.pid)
+    except OSError:
+        pass
+
+    for _ in range(40):
+        if os.path.exists(SOCK):
+            break
+        if proc.poll() is not None:
+            return False
+        time.sleep(0.5)
+    if not os.path.exists(SOCK):
+        return False
+
+    for _ in range(40):
+        try:
+            result = ts("status", timeout=15)
+            out = (result.stdout or "") + (result.stderr or "")
+            if "NoState" not in out:
+                break
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        time.sleep(0.5)
+
+    try:
+        status_out = ts("status", timeout=20).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+    if "Logged out" in status_out:
+        print("FAIL 节点未登录，请执行: tailscale --socket=%s up" % SOCK, file=sys.stderr)
+        return False
+
+    if "Tailscale is stopped" in status_out or "Stopped" in status_out:
+        try:
+            up = ts(
+                "up",
+                "--accept-dns=false",
+                "--hostname=gemini-mcp",
+                "--reset",
+                timeout=60,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            print("FAIL tailscale up 超时或异常: %s" % exc, file=sys.stderr)
+            return False
+        if up.returncode != 0:
+            print(
+                "FAIL tailscale up 失败: " + (up.stderr.strip() or up.stdout.strip()),
+                file=sys.stderr,
+            )
+            return False
+        node_fqdn(retries=20)
+
+    return True
+
+
+def cmd_up():
+    env = load_env()
+    mode = (env.get("TUNNEL_MODE") or "tailscale").strip().lower()
+
+    if mode == "cloudflare":
+        print("MODE=cloudflare")
+        return 0
+
+    port = env.get("PORT") or "8765"
+
+    if not start_daemon():
+        print("FAIL tailscaled 未能启动，见 " + LOG, file=sys.stderr)
+        return 1
+
+    if "Logged out" in ts("status", timeout=15).stdout:
+        print("FAIL 节点未登录，请执行: tailscale --socket=%s up" % SOCK, file=sys.stderr)
+        return 1
+
+    fqdn = node_fqdn()
+    if not fqdn:
+        print("FAIL 取不到节点 MagicDNS 名称（admin console 需开启 MagicDNS）", file=sys.stderr)
+        return 1
+
+    try:
+        ts("funnel", "--https=443", "off", timeout=60)
+        result = ts("funnel", "--bg", port, timeout=120)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print("FAIL funnel 下发超时或异常: %s" % exc, file=sys.stderr)
+        return 1
+    combined = (result.stderr or "") + (result.stdout or "")
+    if result.returncode != 0 and "already" not in combined.lower():
+        print("FAIL funnel 下发失败: " + combined.strip(), file=sys.stderr)
+        return 1
+
+    print("MODE=tailscale")
+    print("FQDN=" + fqdn)
+    return 0
+
+
+def cmd_down():
+    if daemon_alive():
+        try:
+            ts("funnel", "--https=443", "off", timeout=30)
+            ts("down", timeout=20)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    kill_daemon()
+    print("tailscale 已停止")
+    return 0
+
+
+def cmd_probe():
+    if not daemon_alive():
+        print("daemon=down")
+        return 0
+    try:
+        status = ts("status", timeout=15).stdout.strip()
+    except (subprocess.TimeoutExpired, OSError):
+        print("daemon=down")
+        return 0
+    print("daemon=up")
+    print("status=" + (status.splitlines()[0] if status else ""))
+    fqdn = node_fqdn(retries=3)
+    print("fqdn=" + (fqdn or ""))
+    return 0
+
+
+def cmd_pid():
+    pids = find_daemon_pids()
+    if pids:
+        print(pids[0])
+    return 0
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else "probe"
+    handlers = {
+        "up": cmd_up,
+        "down": cmd_down,
+        "probe": cmd_probe,
+        "pid": cmd_pid,
+    }
+    if action not in handlers:
+        print("用法: tunnelctl.py {up|down|probe|pid}", file=sys.stderr)
+        return 2
+    return handlers[action]()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
