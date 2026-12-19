@@ -6,10 +6,13 @@
 与 Cloudflare quick tunnel（备用）。
 
 用法：
-  tunnelctl.py up     按 .env 的 TUNNEL_MODE 起隧道
-  tunnelctl.py down   停隧道
-  tunnelctl.py probe  打印节点状态
-  tunnelctl.py pid    打印 tailscaled PID（未运行时输出空）
+  tunnelctl.py up             按 .env 的 TUNNEL_MODE 起隧道
+  tunnelctl.py down           停隧道
+  tunnelctl.py recover        平滑恢复隧道（不执行 tailscale down/funnel off，减少 Ingress 抖动）
+  tunnelctl.py ensure-funnel  仅补齐 Funnel 规则（不重启 tailscaled）
+  tunnelctl.py health         本地快速健康探测（daemon/state/online/funnel/relay/fqdn）
+  tunnelctl.py probe          打印节点状态
+  tunnelctl.py pid            打印 tailscaled PID（未运行时输出空）
 """
 
 import json
@@ -131,6 +134,46 @@ def daemon_alive():
         return ts("status", timeout=15).returncode == 0
     except (subprocess.TimeoutExpired, OSError):
         return False
+
+
+def funnel_active(port="8765"):
+    """检查本地 tailscaled 是否已开启指向指定端口的 Funnel 规则。"""
+    try:
+        res = ts("funnel", "status", timeout=15)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if res.returncode != 0:
+        return False
+    out = res.stdout or ""
+    low = out.lower()
+    if "funnel on" not in low:
+        return False
+    if port and (":%s" % port) not in out:
+        return False
+    return True
+
+
+def ensure_funnel_rule(port="8765"):
+    """确保 Funnel 规则指向本地端口，避免不必要的 off -> on 路由抖动。"""
+    if funnel_active(port):
+        return True, ""
+    try:
+        result = ts("funnel", "--bg", str(port), timeout=120)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, "funnel 下发超时或异常: %s" % exc
+    combined = (result.stderr or "") + (result.stdout or "")
+    if result.returncode == 0 or "already" in combined.lower():
+        return True, ""
+    # 首次直接下发失败时再尝试清空重配
+    try:
+        ts("funnel", "--https=443", "off", timeout=60)
+        result = ts("funnel", "--bg", str(port), timeout=120)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, "funnel 重配超时或异常: %s" % exc
+    combined = (result.stderr or "") + (result.stdout or "")
+    if result.returncode != 0 and "already" not in combined.lower():
+        return False, "funnel 下发失败: " + combined.strip()
+    return True, ""
 
 
 def rotate_log():
@@ -301,20 +344,99 @@ def cmd_up():
         print("FAIL 取不到节点 MagicDNS 名称（admin console 需开启 MagicDNS）", file=sys.stderr)
         return 1
 
-    try:
-        ts("funnel", "--https=443", "off", timeout=60)
-        result = ts("funnel", "--bg", port, timeout=120)
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        print("FAIL funnel 下发超时或异常: %s" % exc, file=sys.stderr)
-        return 1
-    combined = (result.stderr or "") + (result.stdout or "")
-    if result.returncode != 0 and "already" not in combined.lower():
-        print("FAIL funnel 下发失败: " + combined.strip(), file=sys.stderr)
+    ok_funnel, err_msg = ensure_funnel_rule(port)
+    if not ok_funnel:
+        print("FAIL " + err_msg, file=sys.stderr)
         return 1
 
     print("MODE=tailscale")
     print("FQDN=" + fqdn)
     return 0
+
+
+def cmd_ensure_funnel():
+    env = load_env()
+    mode = (env.get("TUNNEL_MODE") or "tailscale").strip().lower()
+    if mode != "tailscale":
+        print("MODE=" + mode)
+        return 0
+    port = env.get("PORT") or "8765"
+    if not daemon_alive():
+        print("FAIL tailscaled 未运行", file=sys.stderr)
+        return 1
+    fqdn = node_fqdn(retries=5)
+    if not fqdn:
+        print("FAIL 取不到节点 MagicDNS 名称", file=sys.stderr)
+        return 1
+    ok_funnel, err_msg = ensure_funnel_rule(port)
+    if not ok_funnel:
+        print("FAIL " + err_msg, file=sys.stderr)
+        return 1
+    print("MODE=tailscale")
+    print("FQDN=" + fqdn)
+    return 0
+
+
+def cmd_recover():
+    """平滑恢复隧道：直接重启 tailscaled 进程，不主动下发 funnel off / tailscale down。"""
+    env = load_env()
+    mode = (env.get("TUNNEL_MODE") or "tailscale").strip().lower()
+    if mode == "cloudflare":
+        print("MODE=cloudflare")
+        return 0
+    kill_daemon()
+    time.sleep(1)
+    return cmd_up()
+
+
+def cmd_health():
+    """本地快速诊断 tailscaled 运行态、在线状态与 Funnel 规则（不走公网回环）。"""
+    env = load_env()
+    port = env.get("PORT") or "8765"
+    if not os.path.exists(SOCK):
+        print("daemon=down")
+        print("backend_state=Down")
+        print("online=false")
+        print("funnel=false")
+        print("relay=")
+        print("fqdn=")
+        return 1
+    try:
+        res = ts("status", "--json", timeout=15)
+    except (subprocess.TimeoutExpired, OSError):
+        print("daemon=down")
+        print("backend_state=Timeout")
+        print("online=false")
+        print("funnel=false")
+        print("relay=")
+        print("fqdn=")
+        return 1
+    if res.returncode != 0:
+        print("daemon=down")
+        print("backend_state=Error")
+        print("online=false")
+        print("funnel=false")
+        print("relay=")
+        print("fqdn=")
+        return 1
+    try:
+        data = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError:
+        data = {}
+    backend_state = str(data.get("BackendState") or "Unknown")
+    self_node = data.get("Self") or {}
+    online = bool(self_node.get("Online"))
+    relay = str(self_node.get("Relay") or "")
+    fqdn = str(self_node.get("DNSName") or "").rstrip(".")
+    has_funnel = funnel_active(port) if backend_state == "Running" else False
+
+    print("daemon=up")
+    print("backend_state=" + backend_state)
+    print("online=" + ("true" if online else "false"))
+    print("funnel=" + ("true" if has_funnel else "false"))
+    print("relay=" + relay)
+    print("fqdn=" + fqdn)
+    return 0 if (backend_state == "Running" and online and has_funnel) else 1
 
 
 def cmd_down():
@@ -357,11 +479,14 @@ def main():
     handlers = {
         "up": cmd_up,
         "down": cmd_down,
+        "recover": cmd_recover,
+        "ensure-funnel": cmd_ensure_funnel,
+        "health": cmd_health,
         "probe": cmd_probe,
         "pid": cmd_pid,
     }
     if action not in handlers:
-        print("用法: tunnelctl.py {up|down|probe|pid}", file=sys.stderr)
+        print("用法: tunnelctl.py {up|down|recover|ensure-funnel|health|probe|pid}", file=sys.stderr)
         return 2
     return handlers[action]()
 

@@ -31,6 +31,10 @@ TS_SOCK_FILE="$BASE_DIR/ts/tailscaled.sock"
 
 READY_TIMEOUT="${READY_TIMEOUT:-90}"
 WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-25}"
+WATCHDOG_PUB_EVERY="${WATCHDOG_PUB_EVERY:-3}"
+WATCHDOG_GRACE_SEC="${WATCHDOG_GRACE_SEC:-30}"
+WATCHDOG_REBUILD_COOLDOWN="${WATCHDOG_REBUILD_COOLDOWN:-180}"
+WATCHDOG_PUB_FAIL_LIMIT="${WATCHDOG_PUB_FAIL_LIMIT:-4}"
 WATCHDOG_STALE_SEC="${WATCHDOG_STALE_SEC:-75}"
 NOTIFY_HEARTBEAT_LOOPS="${NOTIFY_HEARTBEAT_LOOPS:-4}"
 NOTIFY_ID="gemini-mcp-status"
@@ -64,7 +68,7 @@ load_env() {
           v="${v:1:${#v}-2}"
         fi
         case "$k" in
-          WORKSPACE_DIR|MCP_PATH|HOST|PORT|TUNNEL_MODE|WATCHDOG_INTERVAL|READY_TIMEOUT|NOTIFY_HEARTBEAT_LOOPS)
+          WORKSPACE_DIR|MCP_PATH|HOST|PORT|TUNNEL_MODE|WATCHDOG_INTERVAL|WATCHDOG_PUB_EVERY|WATCHDOG_GRACE_SEC|WATCHDOG_REBUILD_COOLDOWN|WATCHDOG_PUB_FAIL_LIMIT|READY_TIMEOUT|NOTIFY_HEARTBEAT_LOOPS)
             printf -v "$k" '%s' "$v"
             export "$k"
             ;;
@@ -80,6 +84,10 @@ load_env() {
   MCP_PATH="${MCP_PATH%/}"
   TUNNEL_MODE="${TUNNEL_MODE:-tailscale}"
   WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-25}"
+  WATCHDOG_PUB_EVERY="${WATCHDOG_PUB_EVERY:-3}"
+  WATCHDOG_GRACE_SEC="${WATCHDOG_GRACE_SEC:-30}"
+  WATCHDOG_REBUILD_COOLDOWN="${WATCHDOG_REBUILD_COOLDOWN:-180}"
+  WATCHDOG_PUB_FAIL_LIMIT="${WATCHDOG_PUB_FAIL_LIMIT:-4}"
 }
 
 pid_alive() {
@@ -176,6 +184,48 @@ http_probe() {
   printf '%s %s' "$code" "$ms"
 }
 
+curl_error_reason() {
+  local rc="${1:-0}" timeout="${2:-15}"
+  case "$rc" in
+    0)  printf '' ;;
+    6)  printf 'DNS解析失败' ;;
+    7)  printf '连接被拒/不可达' ;;
+    28) printf '超时(%ss)' "$timeout" ;;
+    35) printf 'TLS握手失败' ;;
+    52) printf '空响应' ;;
+    55) printf '发送失败' ;;
+    56) printf '连接被重置' ;;
+    60) printf 'TLS证书校验失败' ;;
+    *)  printf 'curl#%s' "$rc" ;;
+  esac
+}
+
+# 带错误诊断的 HTTP 探测：输出 "code|latency_ms|curl_rc|reason"
+http_probe_diag() {
+  local url="$1" timeout="${2:-15}" err_file out rc=0 code sec ms="0" reason="" raw_err=""
+  err_file="$(mktemp "$RUN_DIR/.curlerr.XXXXXX" 2>/dev/null || printf '%s/.curlerr_%s' "${TMPDIR:-$RUN_DIR}" "$$")"
+  out="$(curl -sS -o /dev/null -m "$timeout" -w '%{http_code} %{time_total}' \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$url" 2>"$err_file")" || rc=$?
+  code="${out%% *}"
+  sec="${out#* }"
+  [ -n "$code" ] || code="000"
+  if [ "$code" != "000" ] && [ -n "$sec" ] && [ "$sec" != "$code" ]; then
+    ms="$(awk -v s="$sec" 'BEGIN{printf "%d", s*1000}' 2>/dev/null || echo 0)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    reason="$(curl_error_reason "$rc" "$timeout")"
+    raw_err="$(tr '\r\n|' '   ' < "$err_file" 2>/dev/null | sed -E 's/curl: \([0-9]+\) //' | cut -c1-60 || true)"
+    if [ -n "$raw_err" ] && [ "$rc" -ne 28 ]; then
+      reason="${reason}: ${raw_err}"
+    fi
+  elif [ "$code" != "200" ]; then
+    reason="HTTP $code"
+  fi
+  rm -f "$err_file" 2>/dev/null || true
+  printf '%s|%s|%s|%s' "$code" "$ms" "$rc" "$reason"
+}
+
 http_code() {
   local res
   res="$(http_probe "$1" "${2:-5}")"
@@ -185,7 +235,7 @@ http_code() {
 # 真实 MCP initialize 协议握手探测：输出 "code latency_ms ok|bad_body|fail"
 mcp_handshake_probe() {
   local url="$1" timeout="${2:-10}" tmp_body out code sec ms flag="fail"
-  tmp_body="$(mktemp "$RUN_DIR/.probe.XXXXXX" 2>/dev/null || printf '/tmp/mcp_probe_%s' "$$")"
+  tmp_body="$(mktemp "$RUN_DIR/.probe.XXXXXX" 2>/dev/null || printf '%s/.probe_%s' "${TMPDIR:-$RUN_DIR}" "$$")"
   out="$(curl -s -o "$tmp_body" -m "$timeout" -w '%{http_code} %{time_total}' \
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-probe","version":"1.0"}}}' \
@@ -341,13 +391,41 @@ wait_http_ready() {
 
 SPAWNED_PID=""
 spawn_detached() {
+  local tmp_pid
+  tmp_pid="$(mktemp "$RUN_DIR/.spawn.XXXXXX" 2>/dev/null || printf '%s/.spawn_%s' "${TMPDIR:-$RUN_DIR}" "$$")"
   if command -v setsid >/dev/null 2>&1; then
-    setsid nohup "$@" < /dev/null &
+    ( setsid nohup "$@" < /dev/null & echo "$!" > "$tmp_pid" )
   else
-    nohup "$@" < /dev/null &
+    ( nohup "$@" < /dev/null & echo "$!" > "$tmp_pid" )
   fi
-  SPAWNED_PID=$!
-  return 0
+  SPAWNED_PID="$(tr -dc '0-9' < "$tmp_pid" 2>/dev/null || true)"
+  rm -f "$tmp_pid" 2>/dev/null || true
+  [ -n "$SPAWNED_PID" ]
+}
+
+# 本地快速读取 Tailscale 健康态（不走公网代理回环）
+TS_H_DAEMON=""; TS_H_STATE=""; TS_H_ONLINE=""; TS_H_FUNNEL=""; TS_H_RELAY=""; TS_H_FQDN=""
+tailscale_local_health() {
+  TS_H_DAEMON="down"; TS_H_STATE="Unknown"; TS_H_ONLINE="false"; TS_H_FUNNEL="false"; TS_H_RELAY=""; TS_H_FQDN=""
+  local out line k v
+  out="$(python3 "$TUNNELCTL" health 2>/dev/null || true)"
+  while IFS= read -r line; do
+    case "$line" in
+      *=*)
+        k="${line%%=*}"
+        v="${line#*=}"
+        case "$k" in
+          daemon)        TS_H_DAEMON="$v" ;;
+          backend_state) TS_H_STATE="$v" ;;
+          online)        TS_H_ONLINE="$v" ;;
+          funnel)        TS_H_FUNNEL="$v" ;;
+          relay)         TS_H_RELAY="$v" ;;
+          fqdn)          TS_H_FQDN="$v" ;;
+        esac
+        ;;
+    esac
+  done <<< "$out"
+  [ "$TS_H_DAEMON" = "up" ] && [ "$TS_H_STATE" = "Running" ] && [ "$TS_H_ONLINE" = "true" ] && [ "$TS_H_FUNNEL" = "true" ]
 }
 
 public_url() {
@@ -590,13 +668,14 @@ start_cf_tunnel() {
 }
 
 start_tunnel_layer() {
+  local action="${1:-up}"
   if [ "$TUNNEL_MODE" = "tailscale" ]; then
     local out fqdn
-    out="$(python3 "$TUNNELCTL" up 2>&1)" || true
+    out="$(python3 "$TUNNELCTL" "$action" 2>&1)" || true
     case "$out" in
       *MODE=tailscale*) ;;
       *)
-        warn "Tailscale Funnel 启动失败：$out"
+        warn "Tailscale Funnel ($action) 失败：$out"
         return 1
         ;;
     esac
@@ -759,21 +838,39 @@ cmd_watchdog_run() {
   trap '[ -n "${WD_SLEEP_PID:-}" ] && kill "$WD_SLEEP_PID" 2>/dev/null || true; wd_log "收到退出信号，Watchdog 停止"; rm -f "$WD_PID_FILE" "$WD_STATUS_FILE"; exit 0' TERM INT
 
   local interval="$WATCHDOG_INTERVAL"
+  local pub_every="${WATCHDOG_PUB_EVERY:-3}"
+  local grace_sec="${WATCHDOG_GRACE_SEC:-30}"
+  local rebuild_cooldown="${WATCHDOG_REBUILD_COOLDOWN:-180}"
+  local pub_fail_limit="${WATCHDOG_PUB_FAIL_LIMIT:-4}"
   local notify_every="${NOTIFY_HEARTBEAT_LOOPS:-4}"
   case "$notify_every" in ''|*[!0-9]*|0) notify_every=4 ;; esac
+  case "$pub_every" in ''|*[!0-9]*|0) pub_every=3 ;; esac
+  case "$grace_sec" in ''|*[!0-9]*) grace_sec=30 ;; esac
+  case "$rebuild_cooldown" in ''|*[!0-9]*) rebuild_cooldown=180 ;; esac
+  case "$pub_fail_limit" in ''|*[!0-9]*|0|1) pub_fail_limit=4 ;; esac
+
+  local start_ts last_rebuild_ts=0
+  start_ts="$(date +%s)"
   local pub_fails=0
   local local_fails=0
+  local ts_offline_fails=0
   local backoff=0
   local loop_count=0
+  local pub_tick=0
   local last_notify_state=""
   local ok_notify_ticks=0
+  local last_pub_summary="宽限期"
   local ws_name
   ws_name="$(basename "$WORKSPACE_DIR")"
 
-  wd_log "Watchdog 启动 (PID $$, 间隔 ${interval}s, 通知节流 ${notify_every} 轮, 模式 $TUNNEL_MODE, 工作区 $WORKSPACE_DIR)"
+  wd_log "Watchdog 启动 (PID $$, 本地间隔 ${interval}s, 公网每 ${pub_every} 轮, 宽限 ${grace_sec}s, 重建冷却 ${rebuild_cooldown}s, 模式 $TUNNEL_MODE, 工作区 $WORKSPACE_DIR)"
   protect_all_running || true
 
   while true; do
+    local now_ts now_hm
+    now_ts="$(date +%s)"
+    now_hm="$(date '+%H:%M')"
+
     # 1. 检测本地 server.py（严格校验 HTTP 200）
     local s_pid local_res local_code local_ms
     s_pid="$(read_pid "$SERVER_PID_FILE")"
@@ -785,8 +882,6 @@ cmd_watchdog_run() {
       local_fails=$((local_fails + 1))
       wd_log "本地探测异常 (PID=${s_pid:-none}, HTTP=$local_code, 第${local_fails}次)"
       if ! pid_alive "$s_pid" || [ "$local_fails" -ge 2 ]; then
-        local now_hm
-        now_hm="$(date '+%H:%M')"
         last_notify_state="recovering"
         ok_notify_ticks=0
         write_wd_status "recovering|$now_hm|重启 server.py (HTTP $local_code)"
@@ -810,18 +905,102 @@ cmd_watchdog_run() {
       local_fails=0
     fi
 
-    # 2. 检测公网隧道可达性（严格校验 HTTP 200，防止 502/503/504 假绿灯）
-    local url pub_res pub_code pub_ms now_hm
-    url="$(public_url || true)"
-    now_hm="$(date '+%H:%M')"
+    # 2. 本地优先检查 Tailscale 守护态（不走手机代理回环，避免误杀健康隧道）
+    local ts_local_ok=1
+    if [ "$TUNNEL_MODE" = "tailscale" ]; then
+      if tailscale_local_health; then
+        ts_offline_fails=0
+        ts_local_ok=1
+      else
+        ts_local_ok=0
+        if [ "$TS_H_DAEMON" = "up" ] && [ "$TS_H_STATE" = "Running" ] && [ "$TS_H_ONLINE" = "true" ] && [ "$TS_H_FUNNEL" != "true" ]; then
+          # 仅 Funnel 规则丢失：轻量补齐，不重启 tailscaled
+          wd_log "本地检测仅 Funnel 规则丢失 (relay=${TS_H_RELAY:-?})，轻量补齐规则"
+          write_wd_status "recovering|$now_hm|补齐 Funnel 规则"
+          if start_tunnel_layer ensure-funnel; then
+            local ensured_url="${TUNNEL_DOMAIN}${MCP_PATH}"
+            printf '%s\n' "$ensured_url" > "$URL_FILE"
+            chmod 600 "$URL_FILE" 2>/dev/null || true
+            wd_log "Funnel 规则已轻量补齐，未中断 tailscaled"
+            ts_local_ok=1
+            ts_offline_fails=0
+          fi
+        else
+          ts_offline_fails=$((ts_offline_fails + 1))
+          wd_log "本地 Tailscale 状态异常 (daemon=$TS_H_DAEMON, state=$TS_H_STATE, online=$TS_H_ONLINE, funnel=$TS_H_FUNNEL, 第${ts_offline_fails}次)"
+          # 进程仍在但暂时离线时先给 Tailscale 自身 10 秒自动重连 DERP 的机会；进程彻底挂掉则立即拉起
+          if [ "$TS_H_DAEMON" = "up" ] && [ "$ts_offline_fails" -eq 1 ]; then
+            write_wd_status "retrying|$now_hm|Tailscale 离线 ($TS_H_STATE)，等待自恢复"
+            wd_sleep 10
+            continue
+          fi
+          last_notify_state="reconnecting"
+          ok_notify_ticks=0
+          write_wd_status "reconnecting|$now_hm|恢复 Tailscale (daemon=$TS_H_DAEMON, online=$TS_H_ONLINE)"
+          notify_status "Gemini MCP · ● 断连重连中 $now_hm" "Tailscale 本地异常 ($TS_H_STATE)，正在平滑恢复..."
+          if start_tunnel_layer recover; then
+            local rec_url="${TUNNEL_DOMAIN}${MCP_PATH}"
+            printf '%s\n' "$rec_url" > "$URL_FILE"
+            chmod 600 "$URL_FILE" 2>/dev/null || true
+            protect_all_running || true
+            last_rebuild_ts="$(date +%s)"
+            ts_offline_fails=0
+            pub_fails=0
+            backoff=0
+            wd_log "Tailscale 已平滑恢复，等待 Ingress 收敛"
+            write_wd_status "ok|$(date '+%H:%M')|Tailscale 已恢复 (relay=${TS_H_RELAY:-tok})"
+            wd_sleep 8
+            continue
+          else
+            if [ "$backoff" -eq 0 ]; then
+              backoff=15
+            elif [ "$backoff" -lt 60 ]; then
+              backoff=$((backoff * 2))
+              [ "$backoff" -gt 60 ] && backoff=60
+            fi
+            last_notify_state="waiting"
+            write_wd_status "waiting|$now_hm|Tailscale 恢复失败，${backoff}s 后重试"
+            wd_log "Tailscale 恢复失败，${backoff}s 后重试"
+            wd_sleep "$backoff"
+            continue
+          fi
+        fi
+      fi
+    fi
 
+    # 3. 公网连通性低频探针（启动宽限期内跳过升级；Tailscale 本地健康时不盲拆隧道）
+    local url elapsed_since_start
+    url="$(public_url || true)"
+    elapsed_since_start=$(( now_ts - start_ts ))
+
+    local should_probe_public=0
+    if [ -z "$url" ]; then
+      should_probe_public=1
+    elif [ "$elapsed_since_start" -lt "$grace_sec" ]; then
+      should_probe_public=0
+      last_pub_summary="宽限中(${elapsed_since_start}/${grace_sec}s)"
+    elif [ "$pub_fails" -gt 0 ] || [ "$pub_tick" -eq 0 ]; then
+      should_probe_public=1
+    fi
+
+    if [ "$should_probe_public" -eq 0 ]; then
+      pub_tick=$(( (pub_tick + 1) % pub_every ))
+      local detail_ok="本地正常"
+      [ -n "$TS_H_RELAY" ] && detail_ok="${detail_ok} | relay=${TS_H_RELAY}"
+      [ -n "$last_pub_summary" ] && detail_ok="${detail_ok} | ${last_pub_summary}"
+      write_wd_status "ok|$now_hm|$detail_ok"
+      loop_count=$((loop_count + 1))
+      if [ $((loop_count % 12)) -eq 0 ]; then
+        protect_all_running || true
+      fi
+      wd_sleep "$interval"
+      continue
+    fi
+
+    local pub_diag pub_code="000" pub_ms="0" pub_rc="0" pub_reason="无公网URL"
     if [ -n "$url" ]; then
-      pub_res="$(http_probe "$url" 12)"
-      pub_code="${pub_res%% *}"
-      pub_ms="${pub_res#* }"
-    else
-      pub_code="000"
-      pub_ms="0"
+      pub_diag="$(http_probe_diag "$url" 15)"
+      IFS='|' read -r pub_code pub_ms pub_rc pub_reason <<< "$pub_diag"
     fi
 
     if [ "$pub_code" = "200" ]; then
@@ -830,6 +1009,8 @@ cmd_watchdog_run() {
       fi
       pub_fails=0
       backoff=0
+      pub_tick=$(( 1 % pub_every ))
+      last_pub_summary="公网 ${pub_ms}ms"
       write_wd_status "ok|$now_hm|HTTP $pub_code (${pub_ms}ms)"
       if [ "$last_notify_state" != "ok" ] || { [ "$(notify_backend)" = "termux-api" ] && [ "$ok_notify_ticks" -eq 0 ]; }; then
         notify_status "Gemini MCP · ● 在线 $now_hm" "工作区: $ws_name | 公网 ${pub_ms}ms | 自动守护中"
@@ -846,10 +1027,37 @@ cmd_watchdog_run() {
     else
       pub_fails=$((pub_fails + 1))
       local err_desc="HTTP $pub_code"
-      [ "$pub_code" = "000" ] && err_desc="HTTP 000/超时"
+      if [ -n "$pub_reason" ]; then
+        err_desc="HTTP $pub_code (rc=$pub_rc $pub_reason)"
+      elif [ "$pub_code" = "000" ]; then
+        err_desc="HTTP 000/无响应"
+      fi
       ok_notify_ticks=0
 
-      if [ "$pub_fails" -eq 1 ]; then
+      # 再次确认本地 Tailscale 是否真的健康：若本地健康，优先视为代理回环波动，克制不盲拆
+      if [ "$TUNNEL_MODE" = "tailscale" ]; then
+        if tailscale_local_health; then
+          ts_local_ok=1
+        else
+          ts_local_ok=0
+        fi
+      fi
+
+      if [ "$TUNNEL_MODE" = "tailscale" ] && [ "$ts_local_ok" -eq 1 ] && [ "$pub_fails" -lt "$pub_fail_limit" ]; then
+        local retry_wait=12
+        [ "$pub_fails" -eq 2 ] && retry_wait=20
+        [ "$pub_fails" -ge 3 ] && retry_wait=30
+        last_notify_state="retrying"
+        wd_log "公网探测异常 #$pub_fails/$pub_fail_limit ($err_desc)，但本地 Tailscale 在线 (relay=${TS_H_RELAY:-?})，疑似代理回环抖动；不拆隧道，${retry_wait}s 后复测"
+        write_wd_status "retrying|$now_hm|代理/公网抖动 #$pub_fails ($err_desc)"
+        if [ "$pub_fails" -eq 2 ]; then
+          notify_status "Gemini MCP · ● 代理回环波动 $now_hm" "公网探针异常 ($err_desc)，Tailscale 本地仍在线，持续复测中..."
+        fi
+        wd_sleep "$retry_wait"
+        continue
+      fi
+
+      if [ "$TUNNEL_MODE" != "tailscale" ] && [ "$pub_fails" -eq 1 ]; then
         last_notify_state="retrying"
         wd_log "公网首次探测异常 ($err_desc)，8 秒后二次复测"
         write_wd_status "retrying|$now_hm|首次异常 ($err_desc)，复测中"
@@ -858,34 +1066,50 @@ cmd_watchdog_run() {
         continue
       fi
 
+      # 冷却锁保护：避免连续拆建造成 Ingress 震荡死循环
+      now_ts="$(date +%s)"
+      local since_rebuild=$(( now_ts - last_rebuild_ts ))
+      if [ "$last_rebuild_ts" -gt 0 ] && [ "$since_rebuild" -lt "$rebuild_cooldown" ] && [ "$ts_local_ok" -eq 1 ]; then
+        local remain=$(( rebuild_cooldown - since_rebuild ))
+        last_notify_state="waiting"
+        wd_log "公网连续 $pub_fails 次异常 ($err_desc)，处于重建冷却期（剩余 ${remain}s）且本地 Tailscale 在线，跳过拆建，30s 后复测"
+        write_wd_status "waiting|$now_hm|冷却期保活 (剩余 ${remain}s | $err_desc)"
+        wd_sleep 30
+        continue
+      fi
+
       last_notify_state="reconnecting"
-      wd_log "公网连续 $pub_fails 次异常 ($err_desc)，开始重建隧道 ($TUNNEL_MODE)"
-      write_wd_status "reconnecting|$now_hm|重建隧道第 ${pub_fails} 次 ($err_desc)"
-      notify_status "Gemini MCP · ● 断连重连中 $now_hm" "隧道异常 ($err_desc)，正在自动重启 $TUNNEL_MODE..."
+      wd_log "公网连续 $pub_fails 次异常 ($err_desc, local_ts_ok=$ts_local_ok)，开始平滑恢复隧道 ($TUNNEL_MODE)"
+      write_wd_status "reconnecting|$now_hm|平滑恢复隧道第 ${pub_fails} 次 ($err_desc)"
+      notify_status "Gemini MCP · ● 断连重连中 $now_hm" "隧道异常 ($err_desc)，正在平滑恢复 $TUNNEL_MODE..."
 
       if [ "$TUNNEL_MODE" = "tailscale" ]; then
-        python3 "$TUNNELCTL" down >/dev/null 2>&1 || true
-        wd_sleep 1
-        if start_tunnel_layer; then
+        if start_tunnel_layer recover; then
+          last_rebuild_ts="$(date +%s)"
           url="${TUNNEL_DOMAIN}${MCP_PATH}"
           printf '%s\n' "$url" > "$URL_FILE"
           chmod 600 "$URL_FILE" 2>/dev/null || true
           protect_all_running || true
-          local check_code
-          check_code="$(http_code "$url" 15)"
+          # 给 Tailscale Ingress 路由留 4 秒收敛时间再探公网
+          wd_sleep 4
+          local check_diag check_code="000" check_ms="0" check_rc="0" check_reason=""
+          check_diag="$(http_probe_diag "$url" 15)"
+          IFS='|' read -r check_code check_ms check_rc check_reason <<< "$check_diag"
           if [ "$check_code" = "200" ]; then
-            wd_log "Tailscale Funnel 重建成功并恢复公网 (HTTP $check_code)"
+            wd_log "Tailscale Funnel 平滑恢复成功并打通公网 (HTTP $check_code, ${check_ms}ms)"
             pub_fails=0
             backoff=0
+            pub_tick=$(( 1 % pub_every ))
+            last_pub_summary="公网 ${check_ms}ms"
             now_hm="$(date '+%H:%M')"
             last_notify_state="ok"
             ok_notify_ticks=1
-            write_wd_status "ok|$now_hm|重连成功 HTTP $check_code"
+            write_wd_status "ok|$now_hm|重连成功 HTTP $check_code (${check_ms}ms)"
             notify_status "Gemini MCP · ● 正常 $now_hm" "已自动重连 | 工作区: $ws_name"
             wd_sleep "$interval"
             continue
           else
-            wd_log "Tailscale Funnel 已启动但公网校验未达 200 (HTTP $check_code)"
+            wd_log "Tailscale Funnel 已恢复但公网暂未达 200 (HTTP $check_code, rc=$check_rc $check_reason)"
           fi
         fi
       else
@@ -893,7 +1117,8 @@ cmd_watchdog_run() {
         cf_pid="$(read_pid "$CF_PID_FILE")"
         pid_alive "$cf_pid" && kill -TERM "$cf_pid" 2>/dev/null || true
         rm -f "$CF_PID_FILE"
-        if start_tunnel_layer; then
+        if start_tunnel_layer up; then
+          last_rebuild_ts="$(date +%s)"
           url="${TUNNEL_DOMAIN}${MCP_PATH}"
           printf '%s\n' "$url" > "$URL_FILE"
           chmod 600 "$URL_FILE" 2>/dev/null || true
@@ -987,15 +1212,17 @@ cmd_start() {
   local url="${TUNNEL_DOMAIN}${MCP_PATH}"
   ok "隧道已建立 ($TUNNEL_MODE): $TUNNEL_DOMAIN"
 
-  local code retry=0
-  code="$(http_code "$url" 15)"
+  local diag code="000" ms="0" rc="0" reason="" retry=0
+  diag="$(http_probe_diag "$url" 15)"
+  IFS='|' read -r code ms rc reason <<< "$diag"
   while [ "$code" != "200" ] && [ "$retry" -lt 6 ]; do
     sleep 3
     retry=$((retry + 1))
-    code="$(http_code "$url" 12)"
+    diag="$(http_probe_diag "$url" 15)"
+    IFS='|' read -r code ms rc reason <<< "$diag"
   done
   if [ "$code" != "200" ]; then
-    warn "公网自检失败（期望 HTTP 200，实际 HTTP $code），日志尾部："
+    warn "公网自检失败（期望 HTTP 200，实际 HTTP $code, rc=$rc ${reason}），日志尾部："
     if [ "$TUNNEL_MODE" = "tailscale" ]; then
       tail -n 20 "$TS_LOG" >&2 2>/dev/null || true
     else
@@ -1293,7 +1520,7 @@ apply_switch_target() {
   real_base="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BASE_DIR")"
   real_current="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WORKSPACE_DIR")"
   case "$real_target" in
-    "$real_base"|"$real_base"/*)
+    "$real_base"|"$real_base"/*|/root/gemini-mcp|/root/gemini-mcp/*)
       warn "禁止将工作区指向部署目录（避免暴露 .env 与私钥）"
       return 1
       ;;
@@ -1490,7 +1717,7 @@ cmd_bookmark() {
       real_p="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$bpath")"
       real_base="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BASE_DIR")"
       case "$real_p" in
-        "$real_base"|"$real_base"/*)
+        "$real_base"|"$real_base"/*|/root/gemini-mcp|/root/gemini-mcp/*)
           die "禁止将部署目录加入书签"
           ;;
       esac
@@ -1827,6 +2054,16 @@ cmd_doctor() {
 
   say ""
   cmd_status || true
+
+  if [ "$TUNNEL_MODE" = "tailscale" ]; then
+    say ""
+    if tailscale_local_health; then
+      ok "Tailscale 本地健康态：state=$TS_H_STATE | online=$TS_H_ONLINE | funnel=$TS_H_FUNNEL | relay=${TS_H_RELAY:-?}"
+    else
+      warn "Tailscale 本地健康态异常：daemon=$TS_H_DAEMON | state=$TS_H_STATE | online=$TS_H_ONLINE | funnel=$TS_H_FUNNEL | relay=${TS_H_RELAY:-?}"
+    fi
+    say "守护防抖参数：本地 ${WATCHDOG_INTERVAL}s | 公网每 ${WATCHDOG_PUB_EVERY} 轮 | 宽限 ${WATCHDOG_GRACE_SEC}s | 冷却 ${WATCHDOG_REBUILD_COOLDOWN}s | 连续失败上限 ${WATCHDOG_PUB_FAIL_LIMIT} 次"
+  fi
 
   if [ -f "$TS_LOG" ]; then
     say ""

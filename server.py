@@ -81,6 +81,11 @@ MAX_JOB_TIMEOUT = 1800
 # 无状态模式没有推送内容，但保持连接并心跳，避免客户端把 405 当成连接失败。
 SSE_HOLD_SECONDS = 900
 SSE_HEARTBEAT_SECONDS = 15
+MAX_ACTIVE_SSE = 16
+
+SHUTDOWN_EVENT = threading.Event()
+SSE_LOCK = threading.Lock()
+ACTIVE_SSE = 0
 
 # 列表/遍历时自动过滤的噪音项
 HIDDEN_DIRS = {".git", "__pycache__", "node_modules", ".ruff_cache", ".pytest_cache", TRASH_DIR_NAME}
@@ -1848,7 +1853,10 @@ def run_job(job: Job) -> None:
             try:
                 os.killpg(job.proc.pid, signal.SIGKILL)
             except OSError:
-                job.proc.kill()
+                try:
+                    job.proc.kill()
+                except OSError:
+                    pass
 
     job.timer = threading.Timer(job.timeout, on_timeout)
     job.timer.daemon = True
@@ -1988,7 +1996,10 @@ def tool_job_kill(args: dict) -> dict:
 
     try:
         if job.proc is not None:
-            os.killpg(job.proc.pid, signal.SIGKILL)
+            try:
+                os.killpg(job.proc.pid, signal.SIGKILL)
+            except OSError:
+                job.proc.kill()
         killed = True
     except OSError as exc:
         killed = False
@@ -2546,22 +2557,28 @@ class McpHandler(BaseHTTPRequestHandler):
     def _send_json(self, payload, status=200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.close_connection = True
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self._common_headers()
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self._common_headers()
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
 
     def _send_empty(self, status) -> None:
         self.close_connection = True
-        self.send_response(status)
-        self.send_header("Content-Length", "0")
-        self.send_header("Connection", "close")
-        self._common_headers()
-        self.end_headers()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self._common_headers()
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
 
     def _path_matches(self) -> bool:
         raw = urlparse(self.path).path
@@ -2624,6 +2641,27 @@ class McpHandler(BaseHTTPRequestHandler):
 
     def _serve_event_stream(self) -> None:
         """开一条只发心跳的 SSE 流，让客户端的通知通道能正常建立。"""
+        global ACTIVE_SSE
+        with SSE_LOCK:
+            if ACTIVE_SSE >= MAX_ACTIVE_SSE:
+                overloaded = True
+            else:
+                ACTIVE_SSE += 1
+                overloaded = False
+        if overloaded:
+            self.close_connection = True
+            try:
+                self.send_response(503)
+                self.send_header("Retry-After", "5")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self._common_headers()
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                pass
+            log("GET %s -> 503 SSE limit reached (%d)" % (self.path, MAX_ACTIVE_SSE))
+            return
+
         deadline = time.time() + SSE_HOLD_SECONDS
         self.close_connection = True
         try:
@@ -2649,8 +2687,10 @@ class McpHandler(BaseHTTPRequestHandler):
             emit(": connected\n\n")
             log("GET %s -> 200 event-stream (client opened notification channel)" % self.path)
 
-            while time.time() < deadline:
-                time.sleep(SSE_HEARTBEAT_SECONDS)
+            while time.time() < deadline and not SHUTDOWN_EVENT.is_set():
+                wait_sec = min(SSE_HEARTBEAT_SECONDS, max(0.1, deadline - time.time()))
+                if SHUTDOWN_EVENT.wait(wait_sec):
+                    break
                 if time.time() >= deadline:
                     break
                 emit(": ping\n\n")
@@ -2658,11 +2698,15 @@ class McpHandler(BaseHTTPRequestHandler):
             # 用 0 长度块正常收尾，避免客户端把关闭当成异常
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
-            log("GET %s -> SSE closed after %.0fs" % (self.path, SSE_HOLD_SECONDS))
-        except (BrokenPipeError, ConnectionResetError):
+            reason = "server shutdown" if SHUTDOWN_EVENT.is_set() else ("%.0fs" % SSE_HOLD_SECONDS)
+            log("GET %s -> SSE closed (%s)" % (self.path, reason))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             log("GET %s -> client closed the event stream" % self.path)
         except Exception:  # noqa: BLE001
             log("GET %s -> event stream error: %s" % (self.path, traceback.format_exc()))
+        finally:
+            with SSE_LOCK:
+                ACTIVE_SSE = max(0, ACTIVE_SSE - 1)
 
     def do_HEAD(self):  # noqa: N802
         # HEAD 不能开流，只回报能力
@@ -2670,12 +2714,15 @@ class McpHandler(BaseHTTPRequestHandler):
             self._send_empty(404)
             return
         self.close_connection = True
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Content-Length", "0")
-        self.send_header("Connection", "close")
-        self._common_headers()
-        self.end_headers()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self._common_headers()
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
 
     def do_POST(self):  # noqa: N802
         started = time.time()
@@ -2822,11 +2869,11 @@ def main(argv=None) -> int:
         log("监听失败 %s:%d -> %s" % (config["host"], config["port"], exc))
         return 1
 
-    stopping = threading.Event()
+    SHUTDOWN_EVENT.clear()
 
     def shutdown(signum, _frame):
         log("收到信号 %s，正在关闭..." % signum)
-        stopping.set()
+        SHUTDOWN_EVENT.set()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
