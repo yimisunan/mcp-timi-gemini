@@ -7,7 +7,7 @@
 
 用法：
   tunnelctl.py up             按 .env 的 TUNNEL_MODE 起隧道
-  tunnelctl.py down           停隧道
+  tunnelctl.py down           停隧道（仅停进程，保留热态 Funnel 配置以加速下次启动）
   tunnelctl.py recover        平滑恢复隧道（不执行 tailscale down/funnel off，减少 Ingress 抖动）
   tunnelctl.py ensure-funnel  仅补齐 Funnel 规则（不重启 tailscaled）
   tunnelctl.py health         本地快速健康探测（daemon/state/online/funnel/relay/fqdn）
@@ -321,6 +321,24 @@ def start_daemon():
     return True
 
 
+def wait_online(timeout_sec=20):
+    """等待 tailscaled 进入 Running 且 Online 状态（DERP 已连通），超时不报错仅返回 False。"""
+    deadline = time.time() + max(1, int(timeout_sec))
+    while time.time() < deadline:
+        try:
+            res = ts("status", "--json", timeout=10)
+            if res.returncode == 0:
+                data = json.loads(res.stdout or "{}")
+                backend_state = str(data.get("BackendState") or "")
+                online = bool((data.get("Self") or {}).get("Online"))
+                if backend_state == "Running" and online:
+                    return True
+        except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError):
+            pass
+        time.sleep(1)
+    return False
+
+
 def cmd_up():
     env = load_env()
     mode = (env.get("TUNNEL_MODE") or "tailscale").strip().lower()
@@ -348,6 +366,9 @@ def cmd_up():
     if not ok_funnel:
         print("FAIL " + err_msg, file=sys.stderr)
         return 1
+
+    # 等待 DERP 连通与 Online 就绪，避免尚未连上中继就开始公网探测
+    wait_online(timeout_sec=20)
 
     print("MODE=tailscale")
     print("FQDN=" + fqdn)
@@ -440,14 +461,13 @@ def cmd_health():
 
 
 def cmd_down():
-    if daemon_alive():
-        try:
-            ts("funnel", "--https=443", "off", timeout=30)
-            ts("down", timeout=20)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+    """仅安全停止 tailscaled 进程，不主动注销云端 Funnel 路由与 WantRunning 状态。
+
+    进程停止后外部流量已无法访问本地服务，同时保留热态配置可避免下次启动触发
+    Ingress 路由冷启动收敛延迟（20-45s）。
+    """
     kill_daemon()
-    print("tailscale 已停止")
+    print("tailscale 已停止（保留热态 Funnel 配置）")
     return 0
 
 

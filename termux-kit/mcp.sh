@@ -30,6 +30,7 @@ TS_PID_FILE="$BASE_DIR/ts/tailscaled.pid"
 TS_SOCK_FILE="$BASE_DIR/ts/tailscaled.sock"
 
 READY_TIMEOUT="${READY_TIMEOUT:-90}"
+START_PROBE_TIMEOUT="${START_PROBE_TIMEOUT:-60}"
 WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-25}"
 WATCHDOG_PUB_EVERY="${WATCHDOG_PUB_EVERY:-3}"
 WATCHDOG_GRACE_SEC="${WATCHDOG_GRACE_SEC:-30}"
@@ -68,7 +69,7 @@ load_env() {
           v="${v:1:${#v}-2}"
         fi
         case "$k" in
-          WORKSPACE_DIR|MCP_PATH|HOST|PORT|TUNNEL_MODE|WATCHDOG_INTERVAL|WATCHDOG_PUB_EVERY|WATCHDOG_GRACE_SEC|WATCHDOG_REBUILD_COOLDOWN|WATCHDOG_PUB_FAIL_LIMIT|READY_TIMEOUT|NOTIFY_HEARTBEAT_LOOPS)
+          WORKSPACE_DIR|MCP_PATH|HOST|PORT|TUNNEL_MODE|WATCHDOG_INTERVAL|WATCHDOG_PUB_EVERY|WATCHDOG_GRACE_SEC|WATCHDOG_REBUILD_COOLDOWN|WATCHDOG_PUB_FAIL_LIMIT|READY_TIMEOUT|START_PROBE_TIMEOUT|NOTIFY_HEARTBEAT_LOOPS)
             printf -v "$k" '%s' "$v"
             export "$k"
             ;;
@@ -88,6 +89,7 @@ load_env() {
   WATCHDOG_GRACE_SEC="${WATCHDOG_GRACE_SEC:-30}"
   WATCHDOG_REBUILD_COOLDOWN="${WATCHDOG_REBUILD_COOLDOWN:-180}"
   WATCHDOG_PUB_FAIL_LIMIT="${WATCHDOG_PUB_FAIL_LIMIT:-4}"
+  START_PROBE_TIMEOUT="${START_PROBE_TIMEOUT:-60}"
 }
 
 pid_alive() {
@@ -1212,34 +1214,63 @@ cmd_start() {
   local url="${TUNNEL_DOMAIN}${MCP_PATH}"
   ok "隧道已建立 ($TUNNEL_MODE): $TUNNEL_DOMAIN"
 
-  local diag code="000" ms="0" rc="0" reason="" retry=0
+  local probe_timeout="${START_PROBE_TIMEOUT:-60}"
+  case "$probe_timeout" in ''|*[!0-9]*|0) probe_timeout=60 ;; esac
+  local diag code="000" ms="0" rc="0" reason="" attempt=1 soft_pass=0
+  local probe_start probe_deadline now_s elapsed wait_s remain_s
+  probe_start="$(date +%s)"
+  probe_deadline=$(( probe_start + probe_timeout ))
+
   diag="$(http_probe_diag "$url" 15)"
   IFS='|' read -r code ms rc reason <<< "$diag"
-  while [ "$code" != "200" ] && [ "$retry" -lt 6 ]; do
-    sleep 3
-    retry=$((retry + 1))
+  while [ "$code" != "200" ]; do
+    now_s="$(date +%s)"
+    [ "$now_s" -ge "$probe_deadline" ] && break
+    elapsed=$(( now_s - probe_start ))
+    remain_s=$(( probe_deadline - now_s ))
+    wait_s=3
+    [ "$attempt" -ge 4 ] && wait_s=5
+    [ "$wait_s" -gt "$remain_s" ] && wait_s="$remain_s"
+    say "${C_DIM}[自检] 公网路由收敛中 (第 ${attempt} 次: HTTP ${code}, rc=${rc}${reason:+ $reason})，${wait_s}s 后复测 (${elapsed}/${probe_timeout}s)...${C_RESET}"
+    sleep "$wait_s"
+    attempt=$((attempt + 1))
     diag="$(http_probe_diag "$url" 15)"
     IFS='|' read -r code ms rc reason <<< "$diag"
   done
+
   if [ "$code" != "200" ]; then
-    warn "公网自检失败（期望 HTTP 200，实际 HTTP $code, rc=$rc ${reason}），日志尾部："
-    if [ "$TUNNEL_MODE" = "tailscale" ]; then
-      tail -n 20 "$TS_LOG" >&2 2>/dev/null || true
-    else
-      tail -n 20 "$CF_LOG" >&2 2>/dev/null || true
+    local local_ok=0 ts_ok=0
+    [ "$(http_code "http://$HOST:$PORT$MCP_PATH" 5)" = "200" ] && local_ok=1
+    if [ "$TUNNEL_MODE" = "tailscale" ] && tailscale_local_health; then
+      ts_ok=1
     fi
-    cmd_stop >/dev/null 2>&1 || true
-    return 1
-  fi
-  ok "公网自检通过 (ping -> HTTP $code)"
-  local hs_res hs_code hs_ms hs_flag
-  hs_res="$(mcp_handshake_probe "$url" 15)"
-  hs_code="${hs_res%% *}"; hs_res="${hs_res#* }"
-  hs_ms="${hs_res%% *}"; hs_flag="${hs_res#* }"
-  if [ "$hs_flag" = "ok" ]; then
-    ok "公网真实 MCP 握手通过 (initialize -> HTTP $hs_code, ${hs_ms}ms)"
+
+    if [ "$TUNNEL_MODE" = "tailscale" ] && [ "$local_ok" -eq 1 ] && [ "$ts_ok" -eq 1 ]; then
+      soft_pass=1
+      warn "公网回环自检在 ${probe_timeout}s 内暂未返回 200 (HTTP $code, rc=$rc ${reason})"
+      warn "但本地 server (HTTP 200) 与 Tailscale 均在线 (state=$TS_H_STATE, relay=${TS_H_RELAY:-?}, funnel=on)"
+      warn "疑似手机代理回环抖动或边缘路由仍在收敛；跳过强制停止，直接交给 Watchdog 后台守护"
+    else
+      warn "公网自检失败（期望 HTTP 200，实际 HTTP $code, rc=$rc ${reason}），日志尾部："
+      if [ "$TUNNEL_MODE" = "tailscale" ]; then
+        tail -n 20 "$TS_LOG" >&2 2>/dev/null || true
+      else
+        tail -n 20 "$CF_LOG" >&2 2>/dev/null || true
+      fi
+      cmd_stop >/dev/null 2>&1 || true
+      return 1
+    fi
   else
-    warn "公网 MCP 握手告警 (HTTP $hs_code, ${hs_ms}ms, flag=$hs_flag)，服务已启动但建议执行 mcp doctor 排查"
+    ok "公网自检通过 (ping -> HTTP $code, ${ms}ms)"
+    local hs_res hs_code hs_ms hs_flag
+    hs_res="$(mcp_handshake_probe "$url" 15)"
+    hs_code="${hs_res%% *}"; hs_res="${hs_res#* }"
+    hs_ms="${hs_res%% *}"; hs_flag="${hs_res#* }"
+    if [ "$hs_flag" = "ok" ]; then
+      ok "公网真实 MCP 握手通过 (initialize -> HTTP $hs_code, ${hs_ms}ms)"
+    else
+      warn "公网 MCP 握手告警 (HTTP $hs_code, ${hs_ms}ms, flag=$hs_flag)，服务已启动但建议执行 mcp doctor 排查"
+    fi
   fi
 
   printf '%s\n' "$url" > "$URL_FILE"
@@ -1268,14 +1299,26 @@ cmd_start() {
 
   local now_hm
   now_hm="$(date '+%H:%M')"
-  write_wd_status "ok|$now_hm|HTTP $code"
-  notify_status "Gemini MCP · ● 正常 $now_hm" "工作区: $(basename "$WORKSPACE_DIR") | 自动守护中"
+  if [ "$soft_pass" -eq 1 ]; then
+    write_wd_status "retrying|$now_hm|本地与隧道在线，公网回环收敛中 (relay=${TS_H_RELAY:-?})"
+    notify_status "Gemini MCP · ● 收敛中 $now_hm" "工作区: $(basename "$WORKSPACE_DIR") | 本地与隧道在线，Watchdog 后台复测中"
+  else
+    write_wd_status "ok|$now_hm|HTTP $code (${ms}ms)"
+    notify_status "Gemini MCP · ● 正常 $now_hm" "工作区: $(basename "$WORKSPACE_DIR") | 自动守护中"
+  fi
 
   say ""
-  say "${C_BOLD}${C_GREEN}================= Gemini MCP 已就绪 (Termux) =================${C_RESET}"
+  if [ "$soft_pass" -eq 1 ]; then
+    say "${C_BOLD}${C_YELLOW}=========== Gemini MCP 已启动 (本地在线，公网收敛中) ===========${C_RESET}"
+  else
+    say "${C_BOLD}${C_GREEN}================= Gemini MCP 已就绪 (Termux) =================${C_RESET}"
+  fi
   say "${C_BOLD}${C_CYAN}$url${C_RESET}"
   say "${C_BOLD}==============================================================${C_RESET}"
   say "工作区：$WORKSPACE_DIR"
+  if [ "$soft_pass" -eq 1 ]; then
+    say "提示：本地服务与 Tailscale 隧道均正常，十余秒后可执行 mcp probe 复测公网握手"
+  fi
   say "常用命令：mcp menu | mcp switch | mcp doctor | mcp test | mcp stop"
   say ""
   return 0
